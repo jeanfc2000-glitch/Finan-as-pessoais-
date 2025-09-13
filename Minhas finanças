@@ -1,0 +1,673 @@
+import React, { useState, useEffect, useRef } from 'react';
+import Chart from 'chart.js/auto';
+import { initializeApp } from 'firebase/app';
+import { getAuth, onAuthStateChanged, signInWithCustomToken, signInAnonymously } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, doc, deleteDoc, setLogLevel } from 'firebase/firestore';
+
+// Global variables from the environment
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : '';
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// Configure debug logging for Firestore
+setLogLevel('debug');
+
+const App = () => {
+    const [transactions, setTransactions] = useState([]);
+    const [currentBalance, setCurrentBalance] = useState(0);
+    const [totalIncome, setTotalIncome] = useState(0);
+    const [totalExpenses, setTotalExpenses] = useState(0);
+    const [insightOutput, setInsightOutput] = useState('');
+    const [weeklySummary, setWeeklySummary] = useState('');
+    const [budgetOutput, setBudgetOutput] = useState('');
+    const [savingsOutput, setSavingsOutput] = useState('');
+    const [ttsStatus, setTtsStatus] = useState('');
+    const [userId, setUserId] = useState(null);
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [isLoading, setIsLoading] = useState(true);
+    const [view, setView] = useState('dashboard'); // New state for navigation
+
+    const [description, setDescription] = useState('');
+    const [amount, setAmount] = useState('');
+    const [type, setType] = useState('income');
+    const [date, setDate] = useState('');
+    const [savingsGoal, setSavingsGoal] = useState('');
+
+    const expensesChartRef = useRef(null);
+    const monthlyExpensesChartRef = useRef(null);
+    const expensesChartInstance = useRef(null);
+    const monthlyExpensesChartInstance = useRef(null);
+    const unsubscribeRef = useRef(null);
+
+    const incomeCategories = [
+        'Salário', 'Freelance', 'Venda de produtos', 'Rendimentos de aluguel',
+        'Investimentos', 'Bónus', 'Presente', 'Reembolso', 'Juros', 'Dividendos',
+        'Pensão', 'Renda extra', 'Mesada', 'Herança', 'Prêmio', 'Receita de royalties',
+        'Aluguel de carro', 'Aluguel de equipamentos', 'Comissão', 'Venda de serviços'
+    ];
+
+    const expenseCategories = [
+        'Aluguel', 'Hipoteca', 'Supermercado', 'Restaurantes', 'Transporte',
+        'Gasolina', 'Contas (água, luz)', 'Internet', 'Telemóvel', 'Entretenimento',
+        'Roupas', 'Saúde', 'Seguro', 'Viagem', 'Educação',
+        'Lazer', 'Assinaturas', 'Ginásio', 'Reparos da casa', 'Impostos'
+    ];
+
+    // Initialize Firebase and set up auth listener
+    useEffect(() => {
+        try {
+            const app = initializeApp(firebaseConfig);
+            const authInstance = getAuth(app);
+            const dbInstance = getFirestore(app);
+            setAuth(authInstance);
+            setDb(dbInstance);
+
+            const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    console.log("No user signed in. Signing in anonymously...");
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(authInstance, initialAuthToken);
+                        } else {
+                            await signInAnonymously(authInstance);
+                        }
+                    } catch (error) {
+                        console.error('Erro ao iniciar sessão:', error);
+                    }
+                }
+                setIsAuthReady(true);
+            });
+
+            return () => {
+                if (unsubscribe) {
+                    unsubscribe();
+                }
+            };
+        } catch (error) {
+            console.error('Erro na inicialização do Firebase:', error);
+        }
+    }, []);
+
+    // Fetch and listen for transactions
+    useEffect(() => {
+        if (!db || !isAuthReady || !userId) return;
+
+        // Clean up previous listener
+        if (unsubscribeRef.current) {
+            unsubscribeRef.current();
+        }
+
+        const transactionsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/transactions`);
+        unsubscribeRef.current = onSnapshot(transactionsCollectionRef, (snapshot) => {
+            const fetchedTransactions = [];
+            snapshot.forEach(doc => {
+                fetchedTransactions.push({ id: doc.id, ...doc.data() });
+            });
+            setTransactions(fetchedTransactions);
+            setIsLoading(false);
+        }, (error) => {
+            console.error("Erro ao carregar transações:", error);
+            setIsLoading(false);
+        });
+
+        // Cleanup on component unmount
+        return () => {
+            if (unsubscribeRef.current) {
+                unsubscribeRef.current();
+            }
+        };
+    }, [db, isAuthReady, userId]);
+
+    // Update charts and summary whenever transactions change
+    useEffect(() => {
+        if (transactions.length > 0 || !isLoading) {
+            updateSummary();
+            updateCharts();
+        }
+    }, [transactions, isLoading]);
+
+    const updateSummary = () => {
+        const income = transactions
+            .filter(t => t.type === 'income')
+            .reduce((sum, t) => sum + t.amount, 0);
+
+        const expenses = transactions
+            .filter(t => t.type === 'expense')
+            .reduce((sum, t) => sum + t.amount, 0);
+
+        setTotalIncome(income);
+        setTotalExpenses(expenses);
+        setCurrentBalance(income - expenses);
+    };
+
+    const updateCharts = () => {
+        // Gráfico de Despesas (Polar Area Chart)
+        if (expensesChartInstance.current) {
+            expensesChartInstance.current.destroy();
+        }
+        const expenseData = transactions.filter(t => t.type === 'expense');
+        const uniqueDescriptions = [...new Set(expenseData.map(t => t.description))];
+        const data = uniqueDescriptions.map(desc =>
+            expenseData
+                .filter(t => t.description === desc)
+                .reduce((sum, t) => sum + t.amount, 0)
+        );
+        const backgroundColors = [
+            '#4ade80', '#2563eb', '#facc15', '#f87171', '#a855f7',
+            '#3b82f6', '#14b8a6', '#f59e0b', '#ef4444', '#8b5cf6',
+            '#c084fc', '#f97316', '#10b981', '#6366f1', '#eab308',
+            '#ec4899', '#f472b6', '#ef4444', '#1d4ed8', '#0d9488'
+        ];
+        expensesChartInstance.current = new Chart(expensesChartRef.current, {
+            type: 'polarArea',
+            data: {
+                labels: uniqueDescriptions,
+                datasets: [{
+                    data: data,
+                    backgroundColor: backgroundColors,
+                    borderColor: '#ffffff',
+                    borderWidth: 2,
+                }]
+            },
+            options: { responsive: true, plugins: { legend: { position: 'top' } } }
+        });
+
+        // Gráfico de Despesas Mensais (Bar Chart)
+        if (monthlyExpensesChartInstance.current) {
+            monthlyExpensesChartInstance.current.destroy();
+        }
+        const monthlyData = transactions.filter(t => t.type === 'expense').reduce((acc, curr) => {
+            const date = new Date(curr.date);
+            const month = date.toLocaleString('pt-BR', { month: 'short', year: '2-digit' });
+            if (!acc[month]) acc[month] = 0;
+            acc[month] += curr.amount;
+            return acc;
+        }, {});
+        monthlyExpensesChartInstance.current = new Chart(monthlyExpensesChartRef.current, {
+            type: 'bar',
+            data: {
+                labels: Object.keys(monthlyData),
+                datasets: [{
+                    label: 'Despesas Mensais',
+                    data: Object.values(monthlyData),
+                    backgroundColor: '#6366f1',
+                    borderRadius: 6,
+                }]
+            },
+            options: {
+                responsive: true,
+                scales: { x: { grid: { display: false } }, y: { beginAtZero: true } },
+                plugins: { legend: { display: false } }
+            }
+        });
+    };
+
+    const handleFormSubmit = async (e) => {
+        e.preventDefault();
+        if (!db || !userId) {
+            console.error("Firebase não está pronto.");
+            return;
+        }
+
+        const newTransaction = {
+            description,
+            amount: parseFloat(amount),
+            type,
+            date,
+            timestamp: new Date().toISOString()
+        };
+
+        try {
+            await addDoc(collection(db, `artifacts/${appId}/users/${userId}/transactions`), newTransaction);
+            setDescription('');
+            setAmount('');
+            setDate('');
+            setInsightOutput('');
+        } catch (error) {
+            console.error("Erro ao adicionar transação:", error);
+        }
+    };
+    
+    const handleDeleteTransaction = async (id) => {
+      if (!db || !userId) {
+        console.error("Firebase não está pronto.");
+        return;
+      }
+      try {
+        await deleteDoc(doc(db, `artifacts/${appId}/users/${userId}/transactions`, id));
+      } catch (error) {
+        console.error("Erro ao apagar transação:", error);
+      }
+    };
+
+    const callGeminiAPI = async (systemPrompt, userQuery) => {
+        const apiKey = "";
+        if (!apiKey) {
+            return 'Erro: Chave de API em falta. Por favor, contacte o suporte.';
+        }
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+        try {
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                tools: [{ "google_search": {} }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+            };
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            const result = await response.json();
+            return result?.candidates?.[0]?.content?.parts?.[0]?.text || 'Não foi possível gerar a resposta.';
+        } catch (error) {
+            console.error('Erro ao chamar a API do Gemini:', error);
+            return 'Erro ao gerar resposta. Tenta novamente.';
+        }
+    };
+
+    const handleGenerateInsight = async () => {
+        if (!description || !amount || !date) return;
+        setInsightOutput('A gerar insight...');
+        const systemPrompt = "Atua como um assistente financeiro pessoal. Fornece um insight útil e conciso sobre a transação que te vou dar. Responde com uma frase.";
+        const userQuery = `Analisa a seguinte transação: ${description} de R$ ${parseFloat(amount).toFixed(2)}.`;
+        const result = await callGeminiAPI(systemPrompt, userQuery);
+        setInsightOutput(result);
+    };
+
+    const handleGenerateBudget = async () => {
+        if (transactions.length === 0) {
+            setBudgetOutput('Adiciona algumas transações primeiro para que eu possa gerar uma sugestão de orçamento.');
+            return;
+        }
+        setBudgetOutput('A gerar sugestão de orçamento...');
+        const transactionList = transactions.map(t => `${t.description} (R$ ${t.amount.toFixed(2)}, ${t.type === 'income' ? 'receita' : 'despesa'})`).join('\n');
+        const systemPrompt = "Atua como um consultor financeiro. Com base numa lista de transações, cria uma sugestão de orçamento simples e fácil de entender. Agrupa as despesas por categorias (como 'Moradia', 'Alimentação', 'Lazer', etc.) e fornece percentagens de quanto a pessoa deveria idealmente gastar em cada categoria. A resposta deve ser formatada como uma lista de tópicos.";
+        const userQuery = `Com base nas seguintes transações, sugere um plano de orçamento: \n\n${transactionList}`;
+        const result = await callGeminiAPI(systemPrompt, userQuery);
+        setBudgetOutput(result);
+    };
+
+    const handleGenerateWeeklySummary = async () => {
+        if (transactions.length === 0) {
+            setWeeklySummary('Adiciona algumas transações para que eu possa gerar um resumo.');
+            return;
+        }
+        setWeeklySummary('A gerar resumo...');
+        const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const recentTransactions = transactions.filter(t => new Date(t.date) >= sevenDaysAgo);
+        if (recentTransactions.length === 0) {
+            setWeeklySummary('Não há transações nos últimos 7 dias para gerar um resumo.');
+            return;
+        }
+        const transactionList = recentTransactions.map(t => `${t.description} (R$ ${t.amount.toFixed(2)}, ${t.type === 'income' ? 'receita' : 'despesa'})`).join('\n');
+        const systemPrompt = "Atua como um analista financeiro. Analisa a lista de transações dos últimos 7 dias e fornece um resumo conciso. Identifica os principais gastos, receitas e oferece uma conclusão sobre a saúde financeira da semana. A resposta deve ser em formato de tópicos.";
+        const userQuery = `Gera um resumo da semana com base nas seguintes transações: \n\n${transactionList}`;
+        const result = await callGeminiAPI(systemPrompt, userQuery);
+        setWeeklySummary(result);
+    };
+
+    const handleGenerateSavingsPlan = async () => {
+        if (!savingsGoal) {
+            setSavingsOutput('Por favor, insira o seu objetivo de poupança.');
+            return;
+        }
+        setSavingsOutput('A gerar plano de poupança...');
+        const systemPrompt = "Atua como um consultor financeiro motivacional. Cria um plano de poupança em etapas para um objetivo específico. Fornece dicas práticas sobre como atingir o objetivo, incluindo sugestões de corte de gastos e aumento de receita. A resposta deve ser em formato de lista de tópicos com um tom encorajador.";
+        const userQuery = `Cria um plano de poupança detalhado para o seguinte objetivo: "${savingsGoal}".`;
+        const result = await callGeminiAPI(systemPrompt, userQuery);
+        setSavingsOutput(result);
+    };
+
+    const handleSuggestCategory = async () => {
+        if (!description) {
+            setDescription('Por favor, insira uma descrição.');
+            return;
+        }
+        setInsightOutput('A sugerir categoria...');
+        const categories = type === 'income' ? incomeCategories : expenseCategories;
+        const systemPrompt = `Dada a seguinte descrição, identifica a categoria mais provável na lista: [${categories.join(', ')}]. Responde com apenas o nome da categoria.`;
+        const userQuery = `Descrição: ${description}`;
+        const suggestedCategory = await callGeminiAPI(systemPrompt, userQuery);
+        setDescription(suggestedCategory);
+        setInsightOutput(`Categoria sugerida: ${suggestedCategory}`);
+    };
+
+    const pcmToWav = (pcmData, sampleRate) => {
+        const wavHeader = new ArrayBuffer(44);
+        const view = new DataView(wavHeader);
+        const writeString = (v, offset, s) => { for (let i = 0; i < s.length; i++) v.setUint8(offset + i, s.charCodeAt(i)); };
+        writeString(view, 0, 'RIFF');
+        view.setUint32(4, 36 + pcmData.byteLength, true);
+        writeString(view, 8, 'WAVE');
+        writeString(view, 12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeString(view, 36, 'data');
+        view.setUint32(40, pcmData.byteLength, true);
+        return new Blob([wavHeader, pcmData], { type: 'audio/wav' });
+    };
+
+    const base64ToArrayBuffer = (base64) => {
+        const binaryString = atob(base64);
+        const len = binaryString.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) bytes[i] = binaryString.charCodeAt(i);
+        return bytes.buffer;
+    };
+
+    const handleTTS = async () => {
+        const textToSpeak = weeklySummary.trim();
+        if (!textToSpeak || weeklySummary.startsWith('A gerar') || weeklySummary.startsWith('Erro')) {
+            setTtsStatus('Nenhum resumo para ler.');
+            return;
+        }
+
+        setTtsStatus('A gerar áudio...');
+        const apiKey = "";
+        if (!apiKey) {
+            setTtsStatus('Erro: Chave de API em falta.');
+            return;
+        }
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+        const payload = {
+            contents: [{ parts: [{ text: textToSpeak }] }],
+            generationConfig: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                    voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: "Iapetus" }
+                    }
+                }
+            },
+            model: "gemini-2.5-flash-preview-tts"
+        };
+        try {
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+            const result = await response.json();
+            const audioData = result?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            const mimeType = result?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType;
+            if (audioData && mimeType?.startsWith("audio/")) {
+                const sampleRate = parseInt(mimeType.match(/rate=(\d+)/)[1], 10);
+                const pcmBuffer = base64ToArrayBuffer(audioData);
+                const audioBlob = pcmToWav(pcmBuffer, sampleRate);
+                const audioUrl = URL.createObjectURL(audioBlob);
+                const audio = new Audio(audioUrl);
+                audio.play();
+                setTtsStatus('A reproduzir áudio...');
+                audio.onended = () => setTtsStatus('');
+            } else {
+                throw new Error('Formato de áudio inesperado.');
+            }
+        } catch (error) {
+            console.error('Erro ao chamar a API TTS:', error);
+            setTtsStatus('Erro ao gerar áudio.');
+        }
+    };
+    
+    const renderContent = () => {
+        switch (view) {
+            case 'dashboard':
+                return (
+                    <>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-10">
+                            <div className="bg-white rounded-3xl p-6 shadow-xl transition-transform duration-300 hover:scale-105 bg-gradient-to-br from-blue-500 to-blue-600 text-white">
+                                <div className="flex items-center space-x-4">
+                                    <i className="fa-solid fa-wallet text-3xl opacity-80"></i>
+                                    <div>
+                                        <h2 className="text-lg font-medium">Balanço Atual</h2>
+                                        <p className="text-3xl font-bold mt-1">R$ {currentBalance.toFixed(2)}</p>
+                                    </div>
+                                </div>
+                            </div>
+                            <div className="bg-white rounded-3xl p-6 shadow-xl transition-transform duration-300 hover:scale-105 bg-gradient-to-br from-green-500 to-green-600 text-white">
+                                <div className="flex items-center space-x-4">
+                                    <i className="fa-solid fa-arrow-down-long text-3xl opacity-80"></i>
+                                    <div>
+                                        <h2 className="text-lg font-medium">Receitas</h2>
+                                        <p className="text-3xl font-bold mt-1">R$ {totalIncome.toFixed(2)}</p>
+                                    </div>
+                                </div>
+                            </div>
+                            <div className="bg-white rounded-3xl p-6 shadow-xl transition-transform duration-300 hover:scale-105 bg-gradient-to-br from-red-500 to-red-600 text-white">
+                                <div className="flex items-center space-x-4">
+                                    <i className="fa-solid fa-arrow-up-long text-3xl opacity-80"></i>
+                                    <div>
+                                        <h2 className="text-lg font-medium">Despesas</h2>
+                                        <p className="text-3xl font-bold mt-1">R$ {totalExpenses.toFixed(2)}</p>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                            <div className="bg-gray-50 rounded-3xl p-6 shadow-xl">
+                                <h2 className="text-2xl font-semibold text-gray-800 mb-6">Distribuição de Despesas</h2>
+                                <div className="bg-gray-100 rounded-xl p-6">
+                                    <canvas ref={expensesChartRef}></canvas>
+                                </div>
+                            </div>
+                            <div className="bg-gray-50 rounded-3xl p-6 shadow-xl">
+                                <h2 className="text-2xl font-semibold text-gray-800 mb-6">Gastos por Mês</h2>
+                                <div className="bg-gray-100 rounded-xl p-6">
+                                    <canvas ref={monthlyExpensesChartRef}></canvas>
+                                </div>
+                            </div>
+                        </div>
+                    </>
+                );
+            case 'transactions':
+                return (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        <div className="bg-gray-50 rounded-3xl p-6 shadow-xl">
+                            <h2 className="text-2xl font-semibold text-gray-800 mb-6">Adicionar Transação</h2>
+                            <form onSubmit={handleFormSubmit} className="space-y-5">
+                                <div>
+                                    <label htmlFor="description" className="block text-sm font-medium text-gray-700">Descrição</label>
+                                    <div className="relative mt-1">
+                                        <input
+                                            list="categories"
+                                            type="text"
+                                            id="description"
+                                            className="block w-full rounded-xl border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 pl-10 p-2.5"
+                                            placeholder="Ex: Salário, Aluguel"
+                                            value={description}
+                                            onChange={(e) => setDescription(e.target.value)}
+                                            required
+                                        />
+                                        <i className="fa-solid fa-pen-to-square absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"></i>
+                                        <datalist id="categories">
+                                            {type === 'income' ?
+                                                incomeCategories.map(cat => <option key={cat} value={cat} />) :
+                                                expenseCategories.map(cat => <option key={cat} value={cat} />)
+                                            }
+                                        </datalist>
+                                    </div>
+                                </div>
+                                <div>
+                                    <label htmlFor="amount" className="block text-sm font-medium text-gray-700">Valor (R$)</label>
+                                    <div className="relative mt-1">
+                                        <input
+                                            type="number"
+                                            id="amount"
+                                            className="block w-full rounded-xl border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 pl-10 p-2.5"
+                                            step="0.01"
+                                            value={amount}
+                                            onChange={(e) => setAmount(e.target.value)}
+                                            required
+                                        />
+                                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 font-bold">R$</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <label htmlFor="type" className="block text-sm font-medium text-gray-700">Tipo</label>
+                                    <select
+                                        id="type"
+                                        className="mt-1 block w-full rounded-xl border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2.5"
+                                        value={type}
+                                        onChange={(e) => setType(e.target.value)}
+                                    >
+                                        <option value="income">Receita</option>
+                                        <option value="expense">Despesa</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label htmlFor="date" className="block text-sm font-medium text-gray-700">Data</label>
+                                    <input
+                                        type="date"
+                                        id="date"
+                                        className="mt-1 block w-full rounded-xl border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2.5"
+                                        value={date}
+                                        onChange={(e) => setDate(e.target.value)}
+                                        required
+                                    />
+                                </div>
+                                <button type="submit" className="w-full bg-indigo-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-indigo-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2">
+                                    Adicionar Transação
+                                </button>
+                            </form>
+                        </div>
+                        <div className="bg-gray-50 rounded-3xl p-6 shadow-xl">
+                            <h2 className="text-2xl font-semibold text-gray-800 mb-6">Histórico de Transações</h2>
+                            {isLoading ? (
+                                <div className="text-center text-gray-500">A carregar transações...</div>
+                            ) : transactions.length === 0 ? (
+                                <div className="text-center text-gray-500">Nenhuma transação adicionada.</div>
+                            ) : (
+                                <ul className="space-y-4">
+                                    {transactions.sort((a, b) => new Date(b.date) - new Date(a.date)).map((t) => (
+                                        <li key={t.id} className="flex justify-between items-center bg-gray-100 p-4 rounded-xl shadow-sm">
+                                            <div className="flex-grow">
+                                                <p className="font-medium">{t.description}</p>
+                                                <p className="text-sm text-gray-500">{t.date}</p>
+                                            </div>
+                                            <div className={`font-bold ${t.type === 'income' ? 'text-green-600' : 'text-red-600'}`}>
+                                                {t.type === 'income' ? '+' : '-'} R$ {t.amount.toFixed(2)}
+                                            </div>
+                                            <button onClick={() => handleDeleteTransaction(t.id)} className="ml-4 text-red-500 hover:text-red-700 transition-colors duration-200">
+                                                <i className="fa-solid fa-trash-can"></i>
+                                            </button>
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                        </div>
+                    </div>
+                );
+            case 'insights':
+                return (
+                    <div className="bg-gray-50 rounded-3xl p-6 shadow-xl space-y-8">
+                        <div>
+                            <h2 className="text-2xl font-semibold text-gray-800 mb-6">IA & Insights</h2>
+                            <div className="space-y-4">
+                                <h3 className="text-lg font-medium text-gray-700 mb-2">Análise de Transação</h3>
+                                <button onClick={handleGenerateInsight} className="w-full bg-purple-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-purple-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-purple-500 focus:ring-offset-2 disabled:opacity-50" disabled={!description || !amount || !date}>
+                                    <i className="fa-solid fa-lightbulb mr-2"></i> Gerar Insight ✨
+                                </button>
+                                {insightOutput && <div className="p-4 bg-purple-100 text-purple-800 rounded-xl">{insightOutput}</div>}
+                                <button onClick={handleSuggestCategory} className="w-full bg-indigo-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-indigo-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2">
+                                    <i className="fa-solid fa-tags mr-2"></i> Sugerir Categoria ✨
+                                </button>
+                            </div>
+                        </div>
+
+                        <div>
+                            <h3 className="text-lg font-medium text-gray-700 mb-2">Resumo Semanal</h3>
+                            <button onClick={handleGenerateWeeklySummary} className="w-full bg-orange-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-orange-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:ring-offset-2">
+                                <i className="fa-solid fa-calendar-week mr-2"></i> Gerar Resumo Semanal ✨
+                            </button>
+                            {weeklySummary && <div className="p-4 bg-orange-100 text-orange-800 rounded-xl mt-4">{weeklySummary}</div>}
+                            <button onClick={handleTTS} className="w-full bg-yellow-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-yellow-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-yellow-500 focus:ring-offset-2 mt-4" disabled={!weeklySummary || weeklySummary.startsWith('A gerar')}>
+                                <i className="fa-solid fa-volume-high mr-2"></i> Ouvir Resumo ✨
+                            </button>
+                            {ttsStatus && <div className="mt-2 text-center text-sm text-gray-500">{ttsStatus}</div>}
+                        </div>
+
+                        <div>
+                            <h3 className="text-lg font-medium text-gray-700 mb-2">Planeador de Poupança</h3>
+                            <input
+                                type="text"
+                                id="savings-goal-input"
+                                className="block w-full rounded-xl border-gray-300 shadow-sm p-2.5"
+                                placeholder="Ex: R$ 5000 para uma viagem"
+                                value={savingsGoal}
+                                onChange={(e) => setSavingsGoal(e.target.value)}
+                            />
+                            <button onClick={handleGenerateSavingsPlan} className="w-full bg-green-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-green-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-offset-2 mt-4 disabled:opacity-50" disabled={!savingsGoal}>
+                                <i className="fa-solid fa-money-bill-trend-up mr-2"></i> Criar Plano de Poupança ✨
+                            </button>
+                            {savingsOutput && <div className="p-4 bg-green-100 text-green-800 rounded-xl mt-4">{savingsOutput}</div>}
+                        </div>
+                        
+                        <div>
+                            <h3 className="text-lg font-medium text-gray-700 mb-2">Sugestão de Orçamento</h3>
+                             <button onClick={handleGenerateBudget} className="w-full bg-pink-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:bg-pink-700 transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:ring-offset-2 disabled:opacity-50">
+                                <i className="fa-solid fa-chart-pie mr-2"></i> Gerar Sugestão de Orçamento ✨
+                            </button>
+                            {budgetOutput && <div className="mt-4 p-4 bg-pink-100 text-pink-800 rounded-xl">{budgetOutput}</div>}
+                        </div>
+                    </div>
+                );
+            default:
+                return null;
+        }
+    };
+
+    return (
+        <div className="p-4 md:p-12 font-['Inter'] bg-gray-100 min-h-screen text-gray-800">
+            <script src="https://kit.fontawesome.com/a076d05399.js" crossOrigin="anonymous"></script>
+            <div className="max-w-6xl mx-auto">
+                <header className="text-center mb-10">
+                    <h1 className="text-4xl font-extrabold text-gray-900 mb-2">Painel de Finanças</h1>
+                    <p className="text-lg text-gray-500">Controle o seu dinheiro com inteligência e estilo.</p>
+                </header>
+                {userId && (
+                    <div className="mb-4 text-center text-gray-600">
+                       <p>O seu ID de Utilizador é: <span className="font-mono text-sm bg-gray-200 rounded-md px-2 py-1">{userId}</span></p>
+                    </div>
+                )}
+                
+                {/* Navigation Bar */}
+                <nav className="mb-8">
+                    <ul className="flex justify-center space-x-2 md:space-x-4">
+                        <li>
+                            <button onClick={() => setView('dashboard')} className={`px-4 py-2 rounded-xl font-medium transition-colors duration-300 ${view === 'dashboard' ? 'bg-indigo-600 text-white' : 'bg-white text-indigo-600 hover:bg-gray-200'}`}>
+                                <i className="fa-solid fa-chart-column mr-2"></i> Painel
+                            </button>
+                        </li>
+                        <li>
+                            <button onClick={() => setView('transactions')} className={`px-4 py-2 rounded-xl font-medium transition-colors duration-300 ${view === 'transactions' ? 'bg-indigo-600 text-white' : 'bg-white text-indigo-600 hover:bg-gray-200'}`}>
+                                <i className="fa-solid fa-money-bill-transfer mr-2"></i> Transações
+                            </button>
+                        </li>
+                        <li>
+                            <button onClick={() => setView('insights')} className={`px-4 py-2 rounded-xl font-medium transition-colors duration-300 ${view === 'insights' ? 'bg-indigo-600 text-white' : 'bg-white text-indigo-600 hover:bg-gray-200'}`}>
+                                <i className="fa-solid fa-lightbulb mr-2"></i> IA & Insights
+                            </button>
+                        </li>
+                    </ul>
+                </nav>
+
+                {renderContent()}
+
+            </div>
+        </div>
+    );
+};
+
+export default App;
